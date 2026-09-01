@@ -79,10 +79,22 @@ describe('mergeStatusUpdate toolhead realtime', () => {
     expect(next.gcodeMove.gcodePosition).toEqual({x: 10, y: 20, z: 30, e: 40});
   });
 
+  /**
+   * The babystep offset must arrive over WS too: a panel that adjusts it has to
+   * see the result of its own command now, not on the next REST heartbeat.
+   */
+  test('merges homing_origin — the live babystep offset', () => {
+    const next = mergeStatusUpdate(baseStatus(), {
+      gcode_move: {homing_origin: [0, 0, -0.075, 0]},
+    });
+    expect(next.gcodeMove.homingOrigin).toEqual({x: 0, y: 0, z: -0.075, e: 0});
+  });
+
   test('leaves gcode_position alone when the update omits it', () => {
     const prev = baseStatus();
     const next = mergeStatusUpdate(prev, {gcode_move: {speed_factor: 0.5}});
     expect(next.gcodeMove.speedFactor).toBe(0.5);
     expect(next.gcodeMove.gcodePosition).toBeUndefined();
+    expect(next.gcodeMove.homingOrigin).toBeUndefined();
   });
 });

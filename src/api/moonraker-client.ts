@@ -643,6 +643,16 @@ export class MoonrakerClient {
           e: Number(gm.gcode_position[3] ?? 0),
         },
       }),
+      // homing_origin — the live SET_GCODE_OFFSET / babystep offset; its Z is
+      // what tuning panels display and adjust during a print.
+      ...(Array.isArray(gm.homing_origin) && {
+        homingOrigin: {
+          x: Number(gm.homing_origin[0] ?? 0),
+          y: Number(gm.homing_origin[1] ?? 0),
+          z: Number(gm.homing_origin[2] ?? 0),
+          e: Number(gm.homing_origin[3] ?? 0),
+        },
+      }),
     };
 
     // Part cooling fan — Klipper [fan] section, speed is 0..1 fraction.

@@ -175,6 +175,12 @@ export interface GcodeMove {
    * must fall back to `toolhead.position`.
    */
   gcodePosition?: Position;
+  /**
+   * Current G-code offset (SET_GCODE_OFFSET / babystepping), Klipper's
+   * `homing_origin`. `z` is what tuning panels show as "Z offset". Absent
+   * until a `gcode_move` payload carrying it arrives.
+   */
+  homingOrigin?: Position;
 }
 
 // ─── Fan ───────────────────────────────────────────────────

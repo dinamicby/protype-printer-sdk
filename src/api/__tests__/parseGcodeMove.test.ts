@@ -15,7 +15,9 @@ import {MoonrakerClient} from '../moonraker-client';
 function parse(objects: Record<string, unknown>) {
   const client = new MoonrakerClient({baseUrl: 'http://localhost:7125', mode: 'local'});
   return (client as unknown as {
-    parsePrinterStatus: (o: Record<string, unknown>) => {gcodeMove: {gcodePosition?: unknown; speedFactor: number}};
+    parsePrinterStatus: (o: Record<string, unknown>) => {
+      gcodeMove: {gcodePosition?: unknown; homingOrigin?: unknown; speedFactor: number};
+    };
   }).parsePrinterStatus(objects);
 }
 
@@ -29,5 +31,20 @@ describe('parsePrinterStatus gcode_move', () => {
     const status = parse({gcode_move: {speed_factor: 0.5}});
     expect(status.gcodeMove.gcodePosition).toBeUndefined();
     expect(status.gcodeMove.speedFactor).toBe(0.5);
+  });
+
+  /**
+   * homing_origin is the live SET_GCODE_OFFSET / babystep offset. Tuning panels
+   * both display and adjust it, so — like gcode_position — it has to survive the
+   * REST heartbeat, not just arrive on a WS update.
+   */
+  test('parses homing_origin from the REST snapshot', () => {
+    const status = parse({gcode_move: {homing_origin: [0, 0, -0.125, 0]}});
+    expect(status.gcodeMove.homingOrigin).toEqual({x: 0, y: 0, z: -0.125, e: 0});
+  });
+
+  test('omits homing_origin when the printer does not report it', () => {
+    const status = parse({gcode_move: {speed_factor: 1}});
+    expect(status.gcodeMove.homingOrigin).toBeUndefined();
   });
 });

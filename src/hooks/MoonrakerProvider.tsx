@@ -432,6 +432,17 @@ export function mergeStatusUpdate(
           e: gm.gcode_position[3] ?? prevGcodeMove.gcodePosition?.e ?? 0,
         },
       }),
+      // homing_origin — the babystep offset. Merged here as well as in the REST
+      // parse: a panel that adjusts it must see the result of its own command
+      // now, not on the next heartbeat.
+      ...(Array.isArray(gm.homing_origin) && {
+        homingOrigin: {
+          x: gm.homing_origin[0] ?? prevGcodeMove.homingOrigin?.x ?? 0,
+          y: gm.homing_origin[1] ?? prevGcodeMove.homingOrigin?.y ?? 0,
+          z: gm.homing_origin[2] ?? prevGcodeMove.homingOrigin?.z ?? 0,
+          e: gm.homing_origin[3] ?? prevGcodeMove.homingOrigin?.e ?? 0,
+        },
+      }),
     };
   }
 
