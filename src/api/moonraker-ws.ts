@@ -101,6 +101,53 @@ export function computeReconnectDelay(
 // ─── Diagnostics (gated) ───────────────────────────────────
 
 /**
+ * Без `notify_status_update` дольше этого при ЖИВОМ сокете подписка считается
+ * потерянной и отправляется заново.
+ *
+ * Moonraker хранит подписки клиентов в `KlippyConnection.subscriptions` и
+ * обнуляет словарь, когда теряет свой сокет к Klipper (перезапуск Klipper,
+ * зависшие webhooks). Сокет клиента при этом остаётся открытым и продолжает
+ * получать `notify_proc_stat_update` раз в секунду — статусов не приносит
+ * никогда. Штатный сигнал подписаться заново — `notify_klippy_ready` (по нему
+ * это делают Fluidd и Mainsail); тишина — страховка на случай, когда подписка
+ * пропала без него.
+ */
+export const STALE_SUBSCRIPTION_MS = 90_000;
+
+/** Как часто сторож смотрит на отметку последнего статуса. */
+const HEALTH_CHECK_MS = 15_000;
+
+/**
+ * Здоровье подписки на одном соединении: когда последний раз приходил статус.
+ * Время передаётся снаружи, чтобы правило проверялось без часов.
+ */
+export class SubscriptionHealth {
+  private lastStatus: number;
+
+  constructor(now: number) {
+    this.lastStatus = now;
+  }
+
+  statusSeen(now: number): void {
+    this.lastStatus = now;
+  }
+
+  /** Переподписке надо дать время принести статус, иначе следующая проверка
+   * повторила бы её сразу же. */
+  resubscribed(now: number): void {
+    this.lastStatus = now;
+  }
+
+  needsResubscribe(now: number): boolean {
+    return now - this.lastStatus > STALE_SUBSCRIPTION_MS;
+  }
+
+  silentFor(now: number): number {
+    return Math.max(0, now - this.lastStatus);
+  }
+}
+
+/**
  * WS lifecycle tracing, OFF unless `globalThis.__WSDIAG__ === true`. Routed
  * through console.warn so the kiosk shell's console→shell.log bridge captures
  * it (WebKitGTK doesn't surface console otherwise). Temporary: used to root-
@@ -128,6 +175,8 @@ export class MoonrakerWebSocket {
   private _isConnected = false;
   private subscribedObjects: Record<string, string[] | null> = {};
   private statusUpdateCount = 0; // WSDIAG: pushes actually received
+  private health = new SubscriptionHealth(0);
+  private healthTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(config: MoonrakerWsConfig) {
     this.config = {
@@ -190,12 +239,9 @@ export class MoonrakerWebSocket {
       this.emit('connection', { connected: true });
 
       // Re-subscribe if we had previous subscriptions.
-      // A rejection here must not escape: it becomes a global
-      // unhandledrejection and the shell's bootstrap handler turns it
-      // into a fatal full-screen error (see App.tsx history).
-      if (Object.keys(this.subscribedObjects).length > 0) {
-        this.subscribeObjects(this.subscribedObjects).catch(() => {});
-      }
+      this.health = new SubscriptionHealth(Date.now());
+      this.startHealthWatch();
+      this.resubscribe('socket open');
     };
 
     // Parameter type left to inference: the DOM lib hands this handler a
@@ -209,6 +255,7 @@ export class MoonrakerWebSocket {
       const closed = ev as {code?: number; reason?: string; wasClean?: boolean} | undefined;
       wsdiag(`CLOSE code=${closed?.code} reason=${closed?.reason || '-'} clean=${closed?.wasClean} statusUpdates=${this.statusUpdateCount}`);
       this._isConnected = false;
+      this.stopHealthWatch();
       this.rejectAllPending('WebSocket closed');
       this.emit('connection', { connected: false });
       this.scheduleReconnect();
@@ -243,7 +290,44 @@ export class MoonrakerWebSocket {
       this.ws = null;
     }
     this._isConnected = false;
+    this.stopHealthWatch();
     this.rejectAllPending('Disconnected');
+  }
+
+  /**
+   * Отправить подписку заново — теми же объектами, что были у соединения.
+   *
+   * Реджект не выпускаем наружу: он становится глобальным
+   * unhandledrejection, а bootstrap-обработчик шелла превращает такой в
+   * фатальную ошибку во весь экран (см. историю App.tsx).
+   */
+  private resubscribe(reason: string): void {
+    if (Object.keys(this.subscribedObjects).length === 0) return;
+    wsdiag(`resubscribe (${reason})`);
+    this.health.resubscribed(Date.now());
+    this.subscribeObjects(this.subscribedObjects).catch(() => {});
+  }
+
+  /**
+   * Сторож тишины: сокет жив, а статусов нет — значит Moonraker обнулил
+   * подписку и `notify_klippy_ready` до нас не дошёл. Подписываемся заново.
+   */
+  private startHealthWatch(): void {
+    this.stopHealthWatch();
+    this.healthTimer = setInterval(() => {
+      if (!this._isConnected) return;
+      const now = Date.now();
+      if (!this.health.needsResubscribe(now)) return;
+      wsdiag(`no status for ${Math.round(this.health.silentFor(now) / 1000)}s — resubscribing`);
+      this.resubscribe('status silence');
+    }, HEALTH_CHECK_MS);
+  }
+
+  private stopHealthWatch(): void {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -401,6 +485,7 @@ export class MoonrakerWebSocket {
 
       // Special handling for status updates — emit parsed data
       if (eventName === 'notify_status_update' && Array.isArray(params)) {
+        this.health.statusSeen(Date.now());
         this.statusUpdateCount++;
         if (this.statusUpdateCount === 1 || this.statusUpdateCount % 25 === 0) {
           wsdiag(`status_update #${this.statusUpdateCount}`);
@@ -414,6 +499,12 @@ export class MoonrakerWebSocket {
       // stream is dead app-wide (empty console, PID auto-capture never fires).
       if (eventName === 'notify_gcode_response' && Array.isArray(params)) {
         this.emit('gcode_response', params[0]);
+      }
+      // Moonraker только что пересоздал своё соединение с Klipper, а значит
+      // обнулил подписки всех клиентов, не закрывая их сокетов. Наша в том
+      // числе: без этого сокет живёт, а статусы не приходят больше никогда.
+      if (eventName === 'notify_klippy_ready') {
+        this.resubscribe('klippy ready');
       }
     }
   }
