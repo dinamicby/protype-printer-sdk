@@ -140,3 +140,36 @@ describe('motion mode prefixes', () => {
     expect(scripts).toEqual(['G91\nG1 Z5 F600\nG90']);
   });
 });
+
+describe('listMacros: описания из gcode/help', () => {
+  /** Отвечает на objects/list и gcode/help разными телами, 5xx — по списку. */
+  function stubFetch(opts: { helpStatus?: number; help?: Record<string, string> }) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).includes('/printer/gcode/help')) {
+        const status = opts.helpStatus ?? 200;
+        if (status !== 200) return new Response('klippy not ready', { status });
+        return new Response(JSON.stringify({ result: opts.help ?? {} }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ result: { objects: ['gcode_macro CLEAN_NOZZLE', 'extruder'] } }),
+        { status: 200 },
+      );
+    }));
+  }
+
+  test('описание из help доезжает до GcodeMacro', async () => {
+    stubFetch({ help: { CLEAN_NOZZLE: 'Очистка сопла' } });
+    const res = await clientWith(200).listMacros();
+    expect(res.success).toBe(true);
+    expect(res.data).toEqual([{ name: 'CLEAN_NOZZLE', description: 'Очистка сопла' }]);
+  });
+
+  test('отказ help не валит список макросов', async () => {
+    // Klippy отключён: Moonraker отдаёт 503 на gcode/help. Подсказок нет,
+    // но раздел «Макросы» обязан работать.
+    stubFetch({ helpStatus: 503 });
+    const res = await clientWith(200).listMacros();
+    expect(res.success).toBe(true);
+    expect(res.data).toEqual([{ name: 'CLEAN_NOZZLE' }]);
+  });
+});

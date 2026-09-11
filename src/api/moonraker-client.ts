@@ -41,6 +41,7 @@ import type {
   WebcamConfig,
 } from './types';
 import { parseWebcam } from './webcams';
+import { buildMacroList } from './macros';
 import {
   discoverGenericHeaterObjects,
   genericHeaterSlots,
@@ -1369,17 +1370,21 @@ export class MoonrakerClient {
   // ─── Macros ────────────────────────────────────────────
 
   async listMacros(): Promise<ApiResult<GcodeMacro[]>> {
-    const res = await this.get<any>('/printer/objects/list');
-    if (!res.success || !res.data) return { success: false, error: res.error };
+    // Оба запроса параллельно: help — украшение, и ждать его последовательно
+    // значит удваивать задержку раздела на ровном месте. request() никогда не
+    // бросает, всегда возвращает ApiResult, поэтому Promise.all безопасен.
+    const [objectsRes, helpRes] = await Promise.all([
+      this.get<any>('/printer/objects/list'),
+      this.get<Record<string, string>>('/printer/gcode/help'),
+    ]);
 
-    const objects: string[] = res.data.objects ?? [];
-    const macros: GcodeMacro[] = objects
-      .filter((o) => typeof o === 'string' && o.startsWith('gcode_macro '))
-      .map((o) => ({ name: o.slice('gcode_macro '.length) }))
-      .filter((m) => m.name.length > 0)
-      .sort((a, b) => a.name.localeCompare(b.name));
+    if (!objectsRes.success || !objectsRes.data) return { success: false, error: objectsRes.error };
 
-    return { success: true, data: macros };
+    // Klippy отключён — help отвечает 503. Список макросов при этом обязан
+    // приехать: без описаний раздел беднее, без списка он мёртв.
+    const help = helpRes.success ? helpRes.data : undefined;
+
+    return { success: true, data: buildMacroList(objectsRes.data.objects ?? [], help) };
   }
 
   async runMacro(name: string): Promise<ApiResult<void>> {
