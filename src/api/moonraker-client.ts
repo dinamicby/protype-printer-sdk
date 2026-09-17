@@ -440,9 +440,13 @@ export class MoonrakerClient {
   /**
    * Klipper config warnings (deprecated options, invalid sections) plus whether a
    * SAVE_CONFIG is pending. Sourced from the `configfile` printer object.
+   *
+   * Only the two parsed fields are requested: a bare `?configfile` also carries
+   * `config` and `settings` — the whole printer.cfg twice, 449 KB on a CD400 —
+   * and alert panels poll this every few seconds over the VPN relay.
    */
   async getConfigWarnings(): Promise<ApiResult<{ warnings: string[]; saveConfigPending: boolean }>> {
-    const res = await this.get<any>('/printer/objects/query?configfile');
+    const res = await this.get<any>('/printer/objects/query?configfile=warnings,save_config_pending');
     if (!res.success || !res.data) return res as ApiResult<{ warnings: string[]; saveConfigPending: boolean }>;
     const cf = res.data?.status?.configfile ?? {};
     const raw = Array.isArray(cf.warnings) ? cf.warnings : [];
