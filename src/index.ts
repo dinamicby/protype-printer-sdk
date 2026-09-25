@@ -114,6 +114,10 @@ export {
 
 export * as gcode from './utils/gcode-builder';
 
+// Z-offset → конфиг: цели, формула «стартовое − подстройка», запреты, команда
+// по gcode/help и проверка очереди SAVE_CONFIG — одна модель на все клиенты.
+export * as zOffset from './zoffset';
+
 export { createPoller } from './utils/poller';
 
 export {

@@ -98,6 +98,8 @@ vendor/protype-printer-sdk/
 │   │   ├── format.ts               # formatTemp(), formatDuration(), formatETA(), etc.
 │   │   └── constants.ts            # ENDPOINTS, POLL_INTERVALS, TIMEOUTS
 │   │
+│   ├── zoffset/                    # Z-offset → config: targets, formula, blocks, queue (`zOffset.*`)
+│   │
 │   ├── routes.ts                   # Route constants + URL builders (HUB_ROUTES, KIOSK_ROUTES)
 │   └── index.ts                    # Public API — all exports
 │

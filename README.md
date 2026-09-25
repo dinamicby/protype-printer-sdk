@@ -465,6 +465,28 @@ gcode.batch(                        // multi-line
 )
 ```
 
+### Z-offset → конфиг
+
+Чистая модель сохранения подстройки Z в конфиг — одна на киоск, хаб и
+мобилку. Клиент сам читает принтер и отдаёт сырые ответы; тексты и окна —
+свои у каждого клиента.
+
+```tsx
+import { zOffset } from 'protype-printer-sdk';
+
+const plan = zOffset.planSave(
+  { commands, settings, pending, probe }, // gcode/help, configfile, статус probe
+  { legacyIdexApply: false },             // старый idex_probe: требовать 1.2.0
+);
+const target = plan.kind === 'ready' ? zOffset.defaultTarget(plan.targets, activeExtruder) : null;
+if (target && zOffset.stageBlock(target, { babystepMm, klipperReady, commands }) === null) {
+  const value = zOffset.plannedOffset(target, babystepMm);  // стартовое − подстройка; null — посчитает принтер
+  await sendGcode(zOffset.stageCommand(target, value));    // IDEX_PROBE_STAGE_Z_OFFSET / Z_OFFSET_APPLY_*
+  zOffset.isStaged(await readPending(), target, value);    // «готово» — только по очереди
+}
+// Перед отправкой — zOffset.recheckStage(свежее чтение, показанное, живое): экран мог устареть.
+```
+
 ### Constants
 
 ```tsx
