@@ -84,6 +84,22 @@ describe('planSave — что умеет принтер', () => {
     });
   });
 
+  /**
+   * Запасной список стоковых имён нужен именно здесь: без него `[bltouch]` на
+   * таком Klipper получил бы цель `probe.z_offset` без числа, и проверка
+   * очереди не нашла бы поставленное — «значение не встало».
+   */
+  test('статус без имени, щуп [bltouch] — секция из списка стоковых, число из конфига', () => {
+    const snapshot = cd400({ settings: { bltouch: { z_offset: 2.1 } }, probe: {} });
+
+    expect(targetOf(snapshot)).toMatchObject({
+      key: 'bltouch.z_offset',
+      method: 'probe',
+      section: 'bltouch',
+      configured: 2.1,
+    });
+  });
+
   test('статус называет секцию не в том регистре, что ключи настроек, — число всё равно находится', () => {
     expect(targetOf(qidi({ probe: { name: 'Probe_Air' } }))).toMatchObject({
       section: 'Probe_Air',
