@@ -36,6 +36,7 @@ import type {
   GcodeMove,
   FilamentSensorState,
   FanState,
+  FanLimits,
   Thumbnail,
   TemperatureData,
   WebcamConfig,
@@ -47,6 +48,7 @@ import {
   genericHeaterSlots,
   parseGenericHeaters,
 } from './heaters';
+import { fanLimitsFromSettings, genericFansToQuery, parseGenericFans } from './generic-fans';
 import type { PrinterIdentity } from './match-printer-model';
 // Native deps come from a platform-resolved module: Metro picks
 // native-deps.native.ts (static react-native import), other bundlers get the
@@ -123,6 +125,11 @@ const FALLBACK_GENERIC_HEATERS = [
   'heater_generic Drying_Chamber_4',
 ];
 
+/** The heater_generic names to query: the discovered ones, or the CD400 ones when objects.list said nothing. */
+function genericHeatersToQuery(objectNames: string[] | null): string[] {
+  return objectNames ? discoverGenericHeaterObjects(objectNames) : FALLBACK_GENERIC_HEATERS;
+}
+
 // ─── Client ────────────────────────────────────────────────
 
 export interface GcodeSendEvent {
@@ -178,8 +185,8 @@ export class MoonrakerClient {
   private timeout: number;
   private maxRetries: number;
   private gcodeObservers = new Set<(ev: GcodeSendEvent) => void>();
-  /** `heater_generic` names from objects.list; see discoverGenericHeaters(). */
-  private genericHeaterCache: string[] | null = null;
+  /** printer.objects.list once it answered — heaters and fans are discovered from it; see objectList(). */
+  private objectListCache: string[] | null = null;
 
   constructor(private config: MoonrakerConfig) {
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
@@ -500,7 +507,12 @@ export class MoonrakerClient {
       : {success: false, error: 'objects/query вернул ответ без status'};
   }
 
-  /** Секции `printer.cfg` так, как их назвал Klipper (регистр сохраняется). */
+  /**
+   * Секции `printer.cfg` из `configfile.settings`. Имена секций там в нижнем
+   * регистре (`fan_generic fan_tool1`, `gcode_macro m106` — проверено на Fab 1,
+   * Fab 2 и CD400), в отличие от имён объектов статуса: искать по
+   * `name.toLowerCase()`.
+   */
   async getConfigSettings(): Promise<ApiResult<Record<string, unknown>>> {
     const res = await this.get<any>('/printer/objects/query?configfile=settings');
     if (!res.success) return {success: false, error: res.error};
@@ -511,32 +523,57 @@ export class MoonrakerClient {
     return {success: true, data: settings as Record<string, unknown>};
   }
 
+  /**
+   * `max_power` and `off_below` of every commandable part fan (`fan`,
+   * `fan_generic *`), keyed by the lower-cased section name — look one up
+   * with `fanLimitsFor(limits, objectName)`.
+   *
+   * One `configfile=settings` read (150–230 KB on the Protype fleet), so it is
+   * NOT part of the status poll: ask once per screen that needs it — the
+   * limits change only with a Klipper restart.
+   */
+  async getFanLimits(): Promise<ApiResult<Record<string, FanLimits>>> {
+    const res = await this.getConfigSettings();
+    if (!res.success || !res.data) return { success: false, error: res.error };
+    return { success: true, data: fanLimitsFromSettings(res.data) };
+  }
+
   // ─── Printer Status ────────────────────────────────────
 
   /**
-   * The `heater_generic` object names this printer defines.
+   * printer.objects.list, cached for the client's lifetime once it answers:
+   * the status poll runs every few seconds, and a Klipper config gains a
+   * heater or a fan only with a restart.
    *
-   * Cached for the client's lifetime: the status poll runs every few seconds
-   * and a Klipper config cannot gain a heater without a restart, which drops
-   * the connection and builds a new client anyway.
+   * An unanswered list is not evidence the printer has none, so it is not
+   * cached — the next poll asks again.
    */
-  async discoverGenericHeaters(): Promise<string[]> {
-    if (this.genericHeaterCache) return this.genericHeaterCache;
+  private async objectList(): Promise<string[] | null> {
+    if (this.objectListCache) return this.objectListCache;
     const res = await this.get<any>('/printer/objects/list');
     const names: unknown = res.success ? res.data?.objects : null;
-    // An unanswered list is not evidence the printer has no chamber, so it must
-    // not be cached as an empty result — the next poll asks again.
-    if (!Array.isArray(names)) return FALLBACK_GENERIC_HEATERS;
-    this.genericHeaterCache = discoverGenericHeaterObjects(names as string[]);
-    return this.genericHeaterCache;
+    if (!Array.isArray(names)) return null;
+    this.objectListCache = names as string[];
+    return this.objectListCache;
+  }
+
+  /**
+   * The `heater_generic` object names this printer defines — from the cached
+   * objects.list, or the CD400 names we know how to spell when it is silent.
+   */
+  async discoverGenericHeaters(): Promise<string[]> {
+    return genericHeatersToQuery(await this.objectList());
   }
 
   async getPrinterStatus(): Promise<ApiResult<PrinterStatus>> {
-    // Chambers and dryers live under names this printer's own config picked, so
-    // they have to be discovered before they can be queried. Moonraker answers a
-    // query for an object it lacks with `{}` instead of failing it, which is how
-    // one vendor's hardcoded spelling used to make a real chamber vanish.
-    const genericHeaters = await this.discoverGenericHeaters();
+    // Chambers, dryers and generic fans live under names this printer's own
+    // config picked, so they have to be discovered before they can be queried.
+    // Moonraker answers a query for an object it lacks with `{}` instead of
+    // failing it, which is how one vendor's hardcoded spelling used to make a
+    // real chamber vanish. One objects.list serves both.
+    const objectNames = await this.objectList();
+    const genericHeaters = genericHeatersToQuery(objectNames);
+    const genericFans = genericFansToQuery(objectNames);
 
     // Build query for all relevant objects
     const fsNames = Array.from({ length: 10 }, (_, i) => `FS${i + 1}`);
@@ -559,6 +596,7 @@ export class MoonrakerClient {
       'temperature_sensor bed_glass',
       'save_variables',
       'fan',
+      ...genericFans,
       ...fsNames.map((n) => `filament_switch_sensor ${n}`),
       ...fsNames.map((n) => `filament_motion_sensor ${n}`),
       'bed_mesh',
@@ -760,6 +798,7 @@ export class MoonrakerClient {
       displayStatus,
       gcodeMove,
       fan,
+      genericFans: parseGenericFans(obj),
       filamentSensors,
       saveVariables: parseSaveVariables(obj),
       bedMesh,

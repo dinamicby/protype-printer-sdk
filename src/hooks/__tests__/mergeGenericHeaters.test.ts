@@ -19,6 +19,7 @@ function baseStatus(): PrinterStatus {
     displayStatus: {progress: 0, message: ''},
     gcodeMove: {speedFactor: 1, extrudeFactor: 1, speed: 0},
     fan: null,
+    genericFans: [],
     filamentSensors: [],
     saveVariables: {},
     bedMesh: null,

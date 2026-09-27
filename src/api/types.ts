@@ -242,6 +242,12 @@ export interface PrinterStatus {
   displayStatus: DisplayStatus;
   gcodeMove: GcodeMove;
   fan: FanState | null;
+  /**
+   * Every `fan_generic` this printer reports, under its real Klipper name —
+   * including `fan_generic Fan_Tool1`, the IDEX second head's part fan, which
+   * M106 drives instead of `fan` while T1 prints (KlipperModules `idex_macros`).
+   */
+  genericFans: GenericFanState[];
   filamentSensors: FilamentSensorState[];
   /** Klipper [save_variables] persisted variables (loaded_N, preloaded_N, need_to_*, *_remaining, …) */
   saveVariables: Record<string, number | string | boolean>;
