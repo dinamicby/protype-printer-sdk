@@ -35,6 +35,7 @@ import {
   genericHeaterSlots,
   isGenericHeaterKey,
 } from '../api/heaters';
+import { genericFansToQuery, isGenericFanKey, mergeGenericFan } from '../api/generic-fans';
 import { createPoller } from '../utils/poller';
 import {
   createPrinterStore,
@@ -228,50 +229,21 @@ export function MoonrakerProvider({
       wsdiag(`provider: connection event connected=${data.connected === true}`);
       store.getState().setConnection({ wsConnected: data.connected === true });
 
-      // When WS connects, subscribe to printer objects
+      // When WS connects, subscribe to printer objects — chamber, dryers and
+      // generic fans under this printer's own spelling. A failed objects.list
+      // must never block the base subscription.
       if (data.connected) {
-        const fsSub: Record<string, null> = {};
-        for (let i = 1; i <= 10; i++) {
-          fsSub[`filament_switch_sensor FS${i}`] = null;
-          fsSub[`filament_motion_sensor FS${i}`] = null;
-        }
-        const base: Record<string, null> = {
-          print_stats: null,
-          virtual_sdcard: null,
-          display_status: null,
-          gcode_move: null,
-          toolhead: null,
-          extruder: null,
-          extruder1: null,
-          heater_bed: null,
-          // The CD400 chamber and dryers, kept only as the no-objects.list
-          // fallback — this printer's real ones are added from discovery below.
-          'heater_generic Active_Chamber': null,
-          'heater_generic Drying_Chamber_1': null,
-          'heater_generic Drying_Chamber_2': null,
-          'heater_generic Drying_Chamber_3': null,
-          'heater_generic Drying_Chamber_4': null,
-          'temperature_sensor bed_glass': null,
-          save_variables: null,
-          exclude_object: null,
-          fan: null,
-          ...fsSub,
-        };
-
-        // Chamber/dryers under this printer's own spelling. Without this, a
-        // non-CD400 heater only ever refreshes on the slow HTTP heartbeat —
-        // and a failed objects.list must never block the base subscription.
         ws.listObjects()
-          .then((names) => {
-            for (const name of discoverGenericHeaterObjects(names)) base[name] = null;
+          .then((names) => statusSubscription(names))
+          .catch((e) => {
+            wsdiag(`provider: objects.list FAIL ${e}`);
+            return statusSubscription([]);
           })
-          .catch((e) => wsdiag(`provider: objects.list FAIL ${e}`))
-          .finally(() => {
-            ws.subscribeObjects(base).then(
-              () => wsdiag('provider: subscribe ACK'),
-              (e) => wsdiag(`provider: subscribe FAIL ${e}`),
-            );
-          });
+          .then((objects) => ws.subscribeObjects(objects))
+          .then(
+            () => wsdiag('provider: subscribe ACK'),
+            (e) => wsdiag(`provider: subscribe FAIL ${e}`),
+          );
       }
     };
 
@@ -361,6 +333,55 @@ export function usePrinterSelector<T>(
   // given — identical to plain `useStore(store, selector)` — so a single
   // unconditional call covers both paths without violating rules-of-hooks.
   return useStoreWithEqualityFn(ctx.store, selector, equalityFn);
+}
+
+// ─── Live Subscription ─────────────────────────────────────
+
+/**
+ * What the WebSocket subscribes to on a printer whose objects.list said
+ * `objectNames` (`[]` when it did not answer): a fixed set, plus this
+ * printer's own `heater_generic` objects and its generic fans.
+ *
+ * The fixed set keeps the CD400 chamber/dryer names as the no-list fallback,
+ * and `genericFansToQuery` always adds the IDEX T1 part fan — a value that is
+ * not subscribed refreshes only on the 15 s REST heartbeat.
+ */
+export function statusSubscription(objectNames: string[]): Record<string, null> {
+  const own = [...discoverGenericHeaterObjects(objectNames), ...genericFansToQuery(objectNames)];
+  return {
+    ...fixedSubscription(),
+    ...Object.fromEntries(own.map((name) => [name, null])),
+  };
+}
+
+function fixedSubscription(): Record<string, null> {
+  const fsSub: Record<string, null> = {};
+  for (let i = 1; i <= 10; i++) {
+    fsSub[`filament_switch_sensor FS${i}`] = null;
+    fsSub[`filament_motion_sensor FS${i}`] = null;
+  }
+  return {
+    print_stats: null,
+    virtual_sdcard: null,
+    display_status: null,
+    gcode_move: null,
+    toolhead: null,
+    extruder: null,
+    extruder1: null,
+    heater_bed: null,
+    // The CD400 chamber and dryers, kept only as the no-objects.list
+    // fallback — this printer's real ones are added from discovery.
+    'heater_generic Active_Chamber': null,
+    'heater_generic Drying_Chamber_1': null,
+    'heater_generic Drying_Chamber_2': null,
+    'heater_generic Drying_Chamber_3': null,
+    'heater_generic Drying_Chamber_4': null,
+    'temperature_sensor bed_glass': null,
+    save_variables: null,
+    exclude_object: null,
+    fan: null,
+    ...fsSub,
+  };
 }
 
 // ─── Status Merge Helper ───────────────────────────────────
@@ -531,13 +552,35 @@ export function mergeStatusUpdate(
     };
   }
 
+  // Generic fans, merged by name like the generic heaters. The IDEX second
+  // head's part fan is one: while T1 prints M106 drives it instead of `fan`,
+  // and once the socket is up these deltas are its live value.
+  const fanKeys = Object.keys(update).filter(isGenericFanKey);
+  if (fanKeys.length > 0) {
+    const byName = new Map((prev.genericFans ?? []).map((f) => [f.name, f]));
+    let fansTouched = false;
+    for (const key of fanKeys) {
+      const val = update[key];
+      if (!val || typeof val !== 'object') continue;
+      const merged = mergeGenericFan(key, byName.get(key), val);
+      if (!merged) continue;
+      byName.set(key, merged);
+      fansTouched = true;
+    }
+    if (fansTouched) next.genericFans = [...byName.values()];
+  }
+
   // Toolhead. homed_axes must be merged here too, not just parsed on the REST
   // poll: while the WS is live that poll backs off to a 15 s heartbeat, so
   // homing left every homed-gated control (presets, "go to coordinates") stuck
-  // disabled long after the machine had physically parked.
+  // disabled long after the machine had physically parked. The same goes for
+  // `extruder`, the active tool: a panel showing the active head's part fan
+  // read the previous head for up to 15 s after a tool change.
   if (update.toolhead) {
     const th = update.toolhead;
-    if (th.position || th.homed_axes !== undefined) {
+    const extruder =
+      typeof th.extruder === 'string' && th.extruder !== '' ? th.extruder : undefined;
+    if (th.position || th.homed_axes !== undefined || extruder !== undefined) {
       next.toolhead = {
         ...prev.toolhead,
         ...(th.position && {
@@ -551,6 +594,7 @@ export function mergeStatusUpdate(
         ...(th.homed_axes !== undefined && {
           homed: ['x', 'y', 'z'].map((a) => String(th.homed_axes).includes(a)),
         }),
+        ...(extruder !== undefined && { activeExtruder: extruder }),
       };
     }
   }

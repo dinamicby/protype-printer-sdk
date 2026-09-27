@@ -98,4 +98,27 @@ describe('mergeStatusUpdate toolhead realtime', () => {
     expect(next.gcodeMove.gcodePosition).toBeUndefined();
     expect(next.gcodeMove.homingOrigin).toBeUndefined();
   });
+
+  /**
+   * The active tool must arrive over WS too: the kiosk's fan tile shows the
+   * active head's part fan, and on the 15 s heartbeat it read the previous
+   * head for up to 15 s after a tool change.
+   */
+  test('merges extruder — the active tool switches right away', () => {
+    const next = mergeStatusUpdate(baseStatus(), {toolhead: {extruder: 'extruder1'}});
+    expect(next.toolhead.activeExtruder).toBe('extruder1');
+  });
+
+  test('a tool change keeps the position and the homed flags', () => {
+    const prev = baseStatus();
+    prev.toolhead = {...prev.toolhead, homed: [true, true, true], position: {x: 1, y: 2, z: 3, e: 4}};
+    const next = mergeStatusUpdate(prev, {toolhead: {extruder: 'extruder1'}});
+    expect(next.toolhead.homed).toEqual([true, true, true]);
+    expect(next.toolhead.position).toEqual({x: 1, y: 2, z: 3, e: 4});
+  });
+
+  test('ignores an empty extruder name', () => {
+    const next = mergeStatusUpdate(baseStatus(), {toolhead: {extruder: ''}});
+    expect(next.toolhead.activeExtruder).toBe('extruder');
+  });
 });
