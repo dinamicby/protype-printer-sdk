@@ -186,10 +186,30 @@ export interface GcodeMove {
 // ─── Fan ───────────────────────────────────────────────────
 
 export interface FanState {
-  /** Current fan speed, 0.0–1.0 (Klipper reports as fraction). */
+  /**
+   * Fan speed, 0.0–1.0, as Klipper reports it: AFTER `max_power`
+   * (`fan.py` `_apply_speed` → `last_req_value`), and 0 for a request below
+   * `off_below`. Not what M106 asked for — see `commandedFanSpeed`.
+   */
   speed: number;
   /** Tachometer reading in RPM, null if tach not configured. */
   rpm: number | null;
+}
+
+/** One `fan_generic` as this printer spells it. */
+export interface GenericFanState extends FanState {
+  /** Full Klipper object key, e.g. "fan_generic Fan_Tool1". */
+  name: string;
+  /** Bare config name `SET_FAN_SPEED FAN=` wants, e.g. "Fan_Tool1". */
+  label: string;
+}
+
+/** The fan config options that decide what `speed` reads. */
+export interface FanLimits {
+  /** Klipper `max_power`, (0, 1]; the reported speed is already multiplied by it. */
+  maxPower: number;
+  /** Klipper `off_below`, [0, 1]; a request below it switches the fan off. */
+  offBelow: number;
 }
 
 // ─── Filament Sensors ──────────────────────────────────────

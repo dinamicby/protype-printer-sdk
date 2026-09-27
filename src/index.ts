@@ -26,6 +26,20 @@ export {
   parseGenericHeaters,
 } from './api/heaters';
 export type { GenericHeaterSlots } from './api/heaters';
+// `fan_generic` fans and the config limits a fan reading depends on. The IDEX
+// second head's part fan is one (`TOOL1_PART_FAN`): while T1 prints, M106
+// drives it instead of `fan`.
+export {
+  DEFAULT_FAN_LIMITS,
+  TOOL1_PART_FAN,
+  commandedFanSpeed,
+  discoverGenericFanObjects,
+  fanLimitsFor,
+  fanLimitsFromSettings,
+  genericFanLabel,
+  isGenericFanKey,
+  parseGenericFans,
+} from './api/generic-fans';
 // Подбор модели по тому, чем принтер представился: `getPrinterIdentity()` на
 // клиенте отдаёт личность, эта функция сопоставляет её с каталогом.
 export { matchPrinterModel } from './api/match-printer-model';
@@ -63,6 +77,8 @@ export type {
   KlipperState,
   FilamentSensorState,
   FanState,
+  GenericFanState,
+  FanLimits,
   GcodeFile,
   GcodeFileMetadata,
   PrintHistoryJob,
