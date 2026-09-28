@@ -108,6 +108,18 @@ describe('generic fans in the status poll', () => {
 
     expect(urls.filter((u) => u.includes('objects/list'))).toHaveLength(1);
   });
+
+  test('another base URL asks objects.list again — another printer has other objects', async () => {
+    const urls = stubMoonraker(FAB2_OBJECTS, FAB2_STATUS);
+    const c = client();
+    await c.getPrinterStatus();
+    c.setBaseUrl('http://y');
+    await c.getPrinterStatus();
+
+    const lists = urls.filter((u) => u.includes('objects/list'));
+    expect(lists).toHaveLength(2);
+    expect(lists[1]).toContain('http://y');
+  });
 });
 
 describe('getFanLimits', () => {

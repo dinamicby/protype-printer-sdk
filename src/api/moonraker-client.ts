@@ -199,6 +199,9 @@ export class MoonrakerClient {
   setBaseUrl(url: string): void {
     this.baseUrl = url.replace(/\/$/, '');
     this.config = { ...this.config, baseUrl: this.baseUrl };
+    // Another address may be another printer: its heaters and fans are asked
+    // for again, not borrowed from the previous one's objects.list.
+    this.objectListCache = null;
   }
 
   get url(): string {
