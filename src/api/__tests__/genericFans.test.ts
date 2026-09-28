@@ -136,6 +136,12 @@ describe('fan limits from configfile.settings', () => {
       'fan_generic b': { maxPower: 0.5, offBelow: 0 },
     });
   });
+
+  test('hands out frozen defaults — one consumer cannot change them for everyone', () => {
+    const limits = fanLimitsFor(null, 'fan');
+    expect(limits).toBe(DEFAULT_FAN_LIMITS);
+    expect(Object.isFrozen(limits)).toBe(true);
+  });
 });
 
 describe('commandedFanSpeed', () => {

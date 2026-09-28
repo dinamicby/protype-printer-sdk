@@ -26,8 +26,11 @@ const GENERIC_FAN_PREFIX = 'fan_generic ';
  */
 export const TOOL1_PART_FAN = 'fan_generic Fan_Tool1';
 
-/** Klipper's defaults for a fan section that sets neither option. */
-export const DEFAULT_FAN_LIMITS: FanLimits = { maxPower: 1, offBelow: 0 };
+/**
+ * Klipper's defaults for a fan section that sets neither option. Frozen:
+ * `fanLimitsFor` hands it out by reference.
+ */
+export const DEFAULT_FAN_LIMITS: FanLimits = Object.freeze({ maxPower: 1, offBelow: 0 });
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
