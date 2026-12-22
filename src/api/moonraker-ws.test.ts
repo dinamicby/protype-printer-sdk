@@ -398,8 +398,25 @@ describe('команды через WebSocket', () => {
     expect(last().method).toBe('printer.emergency_stop');
     deliver(sock, {id: last().id, result: 'ok'});
     expect((await stop).success).toBe(true);
-    void client.sendGcode('M1120');
-    expect(last().method).toBe('printer.gcode.script');
+    for (const script of ['M1120', 'M112\nG28']) {
+      void client.sendGcode(script);
+      expect(last()).toMatchObject({method: 'printer.gcode.script', params: {script}});
+    }
+  });
+
+  test('право только на консоль: отказ в остановке отправляет M112 прежним путём', async () => {
+    const {client, sock, last} = setup();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', {status: 403})));
+    void client.sendGcode('M112');
+    deliver(sock, {id: last().id, error: {code: -32601, message: 'blocked by RBAC: printer.control'}});
+    await vi.waitFor(() => expect(last().method).toBe('printer.gcode.script'));
+  });
+
+  test('новая подписка дополняет прежнюю, а не заменяет', () => {
+    const {ws, sock} = subscribedClient();
+    void ws.subscribeObjects({'filament_switch_sensor FS1': null}).catch(() => {});
+    const sent = JSON.parse(sock.sent.at(-1)!).params.objects;
+    expect(Object.keys(sent)).toEqual(['extruder', 'filament_switch_sensor FS1']);
   });
 
   test('вид ошибки RPC и исходный код сохраняются', async () => {

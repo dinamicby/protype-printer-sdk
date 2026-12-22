@@ -997,10 +997,13 @@ export class MoonrakerClient {
     const viaSocket = this.socket?.isLive() ?? false;
     // M112 сценарием ждёт тот же мьютекс, что и все: за долгой командой он не
     // остановил бы ничего. Своя точка входа у остановки работает мимо очереди.
-    const completion = /^\s*M112\b/i.test(script)
-      ? this.emergencyStop()
-      : this.command('printer.gcode.script', { script }, GCODE_RPC_TIMEOUT_MS,
-        () => this.sendHttpGcode(script, timeoutMs));
+    const run = () => this.command('printer.gcode.script', { script }, GCODE_RPC_TIMEOUT_MS,
+      () => this.sendHttpGcode(script, timeoutMs));
+    // Отказ бывает из-за прав: консоль даёт право на G-code, но не на остановку.
+    // Тогда M112 идёт прежним путём.
+    const completion = /^\s*M112\s*(;.*)?$/i.test(script)
+      ? this.emergencyStop().then((stop) => (stop.kind === 'rejected' ? run() : stop))
+      : run();
     for (const cb of this.gcodeObservers) {
       try { cb({ script, completion }); } catch { /* observer bugs must not break sends */ }
     }

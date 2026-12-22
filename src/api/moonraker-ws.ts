@@ -451,7 +451,9 @@ export class MoonrakerWebSocket {
     objects: Record<string, string[] | null>,
   ): Promise<any> {
     this.subscribedObjects = { ...this.subscribedObjects, ...objects };
-    return this.call('printer.objects.subscribe', { objects });
+    // Новая подписка у Moonraker заменяет прежнюю целиком, поэтому шлём весь набор:
+    // иначе датчики филамента оставляли панель без остального статуса.
+    return this.call('printer.objects.subscribe', { objects: this.subscribedObjects });
   }
 
   /**
