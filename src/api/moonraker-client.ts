@@ -953,7 +953,9 @@ export class MoonrakerClient {
   private async sendHttpGcode(script: string, timeoutMs = GCODE_HTTP_TIMEOUT_MS): Promise<ApiResult<void>> {
     // Оставляем соединения WebKit для статуса и аварийной остановки.
     if (this.httpGcodeCount >= MAX_HTTP_GCODE) {
-      return { success: false, kind: 'busy', error: 'Too many pending G-code requests' };
+      // Вид «HTTP <код>» — чтобы экраны, разбирающие строку, сочли это отказом:
+      // команда точно не отправлена, ждать её нечего.
+      return { success: false, kind: 'busy', error: 'HTTP 429: the printer is busy, the command was not sent' };
     }
     this.httpGcodeCount++;
     try {
@@ -993,8 +995,12 @@ export class MoonrakerClient {
    */
   async sendGcode(script: string, {timeoutMs}: {timeoutMs?: number} = {}): Promise<ApiResult<void>> {
     const viaSocket = this.socket?.isLive() ?? false;
-    const completion = this.command('printer.gcode.script', { script }, GCODE_RPC_TIMEOUT_MS,
-      () => this.sendHttpGcode(script, timeoutMs));
+    // M112 сценарием ждёт тот же мьютекс, что и все: за долгой командой он не
+    // остановил бы ничего. Своя точка входа у остановки работает мимо очереди.
+    const completion = /^\s*M112\b/i.test(script)
+      ? this.emergencyStop()
+      : this.command('printer.gcode.script', { script }, GCODE_RPC_TIMEOUT_MS,
+        () => this.sendHttpGcode(script, timeoutMs));
     for (const cb of this.gcodeObservers) {
       try { cb({ script, completion }); } catch { /* observer bugs must not break sends */ }
     }

@@ -188,6 +188,7 @@ export class MoonrakerWebSocket {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _isConnected = false;
   private lastFrameAt: number | null = null;
+  private lastStatusAt: number | null = null;
   private subscribedObjects: Record<string, string[] | null> = {};
   private statusUpdateCount = 0; // WSDIAG: pushes actually received
   private health = new SubscriptionHealth(0);
@@ -217,6 +218,16 @@ export class MoonrakerWebSocket {
   isLive(maxSilenceMs = 10_000): boolean {
     return this._isConnected && this.ws?.readyState === WebSocket.OPEN &&
       this.lastFrameAt !== null && Date.now() - this.lastFrameAt <= maxSilenceMs;
+  }
+
+  /**
+   * Недавно приходил статус от самого Klipper. Это строже, чем {@link isLive}:
+   * notify_proc_stat_update шлёт Moonraker, и при зависшем Klipper эти кадры идут
+   * как ни в чём не бывало — доказательством живого принтера они не служат.
+   */
+  hasFreshStatus(maxSilenceMs = 10_000): boolean {
+    return this.isLive(maxSilenceMs) && this.lastStatusAt !== null &&
+      Date.now() - this.lastStatusAt <= maxSilenceMs;
   }
 
   // ─── Connection Lifecycle ──────────────────────────────
@@ -257,6 +268,7 @@ export class MoonrakerWebSocket {
     }
 
     this.lastFrameAt = null;
+    this.lastStatusAt = null;
     this.ws.onopen = () => {
       this._isConnected = true;
       this.reconnectCount = 0;
@@ -531,7 +543,8 @@ export class MoonrakerWebSocket {
 
       // Special handling for status updates — emit parsed data
       if (eventName === 'notify_status_update' && Array.isArray(params)) {
-        this.health.statusSeen(Date.now());
+        this.lastStatusAt = Date.now();
+        this.health.statusSeen(this.lastStatusAt);
         this.statusUpdateCount++;
         if (this.statusUpdateCount === 1 || this.statusUpdateCount % 25 === 0) {
           wsdiag(`status_update #${this.statusUpdateCount}`);

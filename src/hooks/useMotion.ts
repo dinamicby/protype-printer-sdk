@@ -11,7 +11,7 @@
  */
 import { useMemo, useCallback } from 'react';
 import { useMoonraker } from './MoonrakerProvider';
-import type { Position } from '../api/types';
+import type { ApiResult, Position } from '../api/types';
 
 /**
  * Pure `isHomed` computation, extracted for direct unit testing.
@@ -40,7 +40,7 @@ export interface MotionValue {
 
   // ─── Emergency ────────────────────────────────────
   /** Emergency stop (M112) */
-  emergencyStop: () => Promise<void>;
+  emergencyStop: () => Promise<ApiResult<void>>;
   /** Firmware restart */
   firmwareRestart: () => Promise<void>;
   /** Disable steppers */
@@ -112,9 +112,8 @@ export function useMotion(): MotionValue {
     [client],
   );
 
-  const emergencyStop = useCallback(async () => {
-    await client.emergencyStop();
-  }, [client]);
+  // Исход отдаём вызывающему: недошедшую остановку оператор обязан увидеть.
+  const emergencyStop = useCallback(() => client.emergencyStop(), [client]);
 
   const firmwareRestart = useCallback(async () => {
     await client.firmwareRestart();

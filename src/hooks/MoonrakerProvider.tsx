@@ -46,13 +46,13 @@ import {
 /**
  * Есть ли связь после опроса статуса; `failure` — почему он не удался, `null` — удался.
  *
- * Живой сокет перекрывает только молчание HTTP: опрос мог не дождаться соединения.
- * Ответ с отказом — это ответ: 503 приходит, когда процесс Klipper мёртв, а плата и
- * сокет живы, и показывать застывший статус как живой нельзя.
+ * Статус, идущий по сокету, перекрывает только молчание HTTP: опрос мог не
+ * дождаться соединения. Ответ с отказом — это ответ: 503 приходит, когда процесс
+ * Klipper мёртв, а плата жива, и показывать застывший статус как живой нельзя.
  */
-export function connectedAfterPoll(failure: ApiResult<unknown>['kind'] | null, socketLive: boolean): boolean {
+export function connectedAfterPoll(failure: ApiResult<unknown>['kind'] | null, freshStatus: boolean): boolean {
   if (failure === null) return true;
-  return failure !== 'rejected' && socketLive;
+  return failure !== 'rejected' && freshStatus;
 }
 
 // ─── Context Shape ─────────────────────────────────────────
@@ -209,7 +209,7 @@ export function MoonrakerProvider({
       failure = 'transport';
     }
     store.getState().setConnection({
-      isConnected: connectedAfterPoll(failure, ws.isLive()),
+      isConnected: connectedAfterPoll(failure, ws.hasFreshStatus()),
       error,
     });
   }, [client, store, ws]);
@@ -217,7 +217,7 @@ export function MoonrakerProvider({
   // Poll on interval — createPoller guarantees no overlapping requests
   // (a hung Moonraker used to stack timed-out requests every 2 s).
   //
-  // Cadence is dynamic: while the WS is live and the last poll succeeded, REST
+  // Cadence is dynamic: while the WS brings status and the last poll succeeded, REST
   // polling backs off to a 15 s heartbeat (a safety net against missed WS
   // notifications). Otherwise it runs at client.pollInterval. Следим по таймеру,
   // а не по событию закрытия: за прокси молчащий сокет числится открытым.
@@ -230,7 +230,7 @@ export function MoonrakerProvider({
     let calm = false;
     const watch = setInterval(() => {
       const state = store.getState();
-      const live = ws.isLive();
+      const live = ws.hasFreshStatus();
       const next = live && state.error === null;
       if (next !== calm) {
         calm = next;

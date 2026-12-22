@@ -379,6 +379,29 @@ describe('команды через WebSocket', () => {
     expect(ws.isLive()).toBe(false);
   });
 
+  test('статистика Moonraker — не статус Klipper', () => {
+    vi.useFakeTimers();
+    const {ws, sock} = subscribedClient();
+    deliver(sock, {method: 'notify_proc_stat_update'});
+    expect(ws.hasFreshStatus()).toBe(false);
+    deliver(sock, {method: 'notify_status_update', params: [{}, 1]});
+    expect(ws.hasFreshStatus()).toBe(true);
+    vi.advanceTimersByTime(10_001);
+    deliver(sock, {method: 'notify_proc_stat_update'});
+    expect(ws.isLive()).toBe(true);
+    expect(ws.hasFreshStatus()).toBe(false);
+  });
+
+  test('M112 сценарием — это аварийная остановка мимо очереди', async () => {
+    const {client, sock, last} = setup();
+    const stop = client.sendGcode('M112');
+    expect(last().method).toBe('printer.emergency_stop');
+    deliver(sock, {id: last().id, result: 'ok'});
+    expect((await stop).success).toBe(true);
+    void client.sendGcode('M1120');
+    expect(last().method).toBe('printer.gcode.script');
+  });
+
   test('вид ошибки RPC и исходный код сохраняются', async () => {
     const {ws, sock, last} = setup();
     const call = ws.call('test');
