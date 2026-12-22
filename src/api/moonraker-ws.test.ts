@@ -1,3 +1,4 @@
+import { MoonrakerClient } from './moonraker-client';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import {
   MoonrakerWebSocket,
@@ -220,5 +221,173 @@ describe('SubscriptionHealth', () => {
     h.resubscribed(100_000);
     expect(h.needsResubscribe(100_000 + 1)).toBe(false);
     expect(h.silentFor(100_000 + 5_000)).toBe(5_000);
+  });
+});
+
+describe('команды через WebSocket', () => {
+  function setup() {
+    vi.useFakeTimers();
+    const {ws, sock} = subscribedClient();
+    const client = new MoonrakerClient({baseUrl: 'http://x', mode: 'local', timeout: 1234});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"result":"ok"}')));
+    client.attachSocket(ws);
+    // Живой сокет — тот, что приносит кадры, а не просто открытый.
+    deliver(sock, {method: 'notify_proc_stat_update'});
+    const last = () => JSON.parse(sock.sent[sock.sent.length - 1]);
+    return {client, ws, sock, last};
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  test('шесть команд не занимают HTTP и не задерживают аварийную остановку', async () => {
+    const {client, sock, last, ws} = setup();
+    const pending = Array.from({length: 6}, () => client.sendGcode('G28'));
+    expect(sock.sent.slice(1).map(s => JSON.parse(s))).toEqual(Array(6).fill(
+      expect.objectContaining({method: 'printer.gcode.script', params: {script: 'G28'}})));
+    const stop = client.emergencyStop();
+    expect(last().method).toBe('printer.emergency_stop');
+    deliver(sock, {id: last().id, result: 'ok'});
+    expect((await stop).success).toBe(true);
+    ws.disconnect();
+    for (const result of await Promise.all(pending)) expect(result.kind).toBe('transport');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test.each([[400, 'Must home', 400], [-32601, 'blocked by RBAC: printer:console', 403]] as const)(
+    'отказ %i сохраняет сообщение и не дублирует команду', async (code, message, status) => {
+      const {client, sock, last} = setup();
+      const pending = client.sendGcode('G28');
+      deliver(sock, {id: last().id, error: {code, message}});
+      expect(await pending).toEqual({success: false, kind: 'rejected', error: `HTTP ${status}: ${message}`});
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+  test('сокет закрылся перед отправкой — HTTP для скрипта и перезапуска', async () => {
+    const {client, sock} = setup();
+    sock.readyState = 3;
+    expect((await client.sendGcode('G28')).success).toBe(true);
+    expect((await client.firmwareRestart()).success).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+      'http://x/printer/gcode/script', 'http://x/printer/firmware_restart',
+    ]);
+  });
+
+  test('открытый, но замолчавший сокет: команда и остановка сразу идут по HTTP', async () => {
+    const {client, sock} = setup();
+    const before = sock.sent.length;
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect((await client.sendGcode('G28')).success).toBe(true);
+    expect((await client.emergencyStop()).success).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+      'http://x/printer/gcode/script', 'http://x/printer/emergency_stop',
+    ]);
+    expect(sock.sent.length).toBe(before);
+  });
+
+  // Мастера калибровки узнают потерянный ответ по этим словам (LOST_REPLY в панели).
+  test('обрыв и срок называются как у HTTP, а не словами сокета', async () => {
+    const {client, ws} = setup();
+    const late = client.sendGcode('SAVE_CONFIG', {timeoutMs: 100});
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await late).error).toBe('Request timed out after 100ms');
+    const cut = client.sendGcode('SAVE_CONFIG');
+    ws.disconnect();
+    expect((await cut).error).toMatch(/^Network error: /);
+  });
+
+  test('ошибка с неизвестным исходом отправки не разрешает повтор', async () => {
+    const {client, sock} = setup();
+    sock.send = (frame) => {
+      sock.sent.push(frame);
+      throw new Error('write failed');
+    };
+    expect(await client.sendGcode('G28')).toMatchObject({success: false, kind: 'transport'});
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('срок RPC для G-code — два часа без повтора', async () => {
+    const {client} = setup();
+    const done = vi.fn();
+    const pending = client.sendGcode('PID_CALIBRATE').then(done);
+    await vi.advanceTimersByTimeAsync(7_199_999);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({success: false, kind: 'timeout'}));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('отказ RPC аварийной остановки сразу включает HTTP', async () => {
+    const {client, sock, last} = setup();
+    const stop = client.emergencyStop();
+    deliver(sock, {id: last().id, error: {code: 500, message: 'failed'}});
+    expect((await stop).success).toBe(true);
+    expect(fetch).toHaveBeenCalledWith('http://x/printer/emergency_stop', expect.anything());
+  });
+
+  test('таймаут вызывающего не завершает команду в очереди', async () => {
+    const {client, sock, last} = setup();
+    const done = vi.fn();
+    client.onGcodeSent(({completion}) => { void completion.then(done); });
+    const result = client.sendGcode('PID_CALIBRATE', {timeoutMs: 5000});
+    const {id} = last();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await result).toMatchObject({success: false, kind: 'timeout'});
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(done).not.toHaveBeenCalled();
+    deliver(sock, {id, result: 'ok'});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({success: true}));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('перезапуск не дублируется после срока HTTP', async () => {
+    const {client, last} = setup();
+    const result = client.firmwareRestart();
+    expect(last().method).toBe('printer.firmware_restart');
+    await vi.advanceTimersByTimeAsync(1234);
+    expect((await result).kind).toBe('timeout');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test('при тишине через две секунды остановка повторяется по HTTP', async () => {
+    const {client} = setup();
+    const result = client.emergencyStop();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledWith('http://x/printer/emergency_stop', expect.objectContaining({method: 'POST'}));
+    expect((await result).success).toBe(true);
+  });
+
+  test('активность на текущем соединении учитывает и proc-stat', () => {
+    vi.useFakeTimers();
+    const {ws, sock} = subscribedClient();
+    expect(ws.isLive()).toBe(false);
+    deliver(sock, {method: 'notify_proc_stat_update'});
+    vi.advanceTimersByTime(10_000);
+    expect(ws.isLive()).toBe(true);
+    expect(ws.isLive(9999)).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(ws.isLive()).toBe(false);
+    deliver(sock, {id: 999});
+    expect(ws.isLive()).toBe(true);
+    ws.disconnect();
+    expect(ws.isLive()).toBe(false);
+  });
+
+  test('вид ошибки RPC и исходный код сохраняются', async () => {
+    const {ws, sock, last} = setup();
+    const call = ws.call('test');
+    deliver(sock, {id: last().id, error: {code: -32601, message: 'blocked'}});
+    await expect(call).rejects.toMatchObject({kind: 'rejected', code: -32601, message: 'blocked'});
+    const sent = ws.call('test');
+    sock.onclose!();
+    await expect(sent).rejects.toMatchObject({kind: 'closed', message: 'WebSocket closed'});
+    sock.readyState = 3;
+    await expect(ws.call('test')).rejects.toMatchObject({kind: 'not-sent'});
   });
 });

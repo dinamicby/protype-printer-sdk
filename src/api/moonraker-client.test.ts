@@ -173,3 +173,43 @@ describe('listMacros: описания из gcode/help', () => {
     expect(res.data).toEqual([{ name: 'CLEAN_NOZZLE' }]);
   });
 });
+
+describe('запасной HTTP', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  test('четвёртая команда не отправляется, остановка доступна, место освобождается', async () => {
+    const client = clientWith(5000);
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith('/script')) await pending;
+      return new Response('{"result":"ok"}');
+    }));
+    const first = Array.from({length: 3}, () => client.sendGcode('G28'));
+    const extra = client.sendGcode('M105');
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(await extra).toMatchObject({success: false, kind: 'busy'});
+    expect((await client.emergencyStop()).success).toBe(true);
+    expect(fetch).toHaveBeenLastCalledWith('http://x/printer/emergency_stop', expect.anything());
+    finish();
+    await Promise.all(first);
+    expect((await client.sendGcode('M105')).success).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(5);
+  });
+
+  test('различает таймаут, обрыв и отказ без повторов', async () => {
+    vi.useFakeTimers();
+    const client = clientWith(5000);
+    vi.stubGlobal('fetch', vi.fn()
+      .mockImplementationOnce((_, init: RequestInit) => new Promise((_, reject) =>
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason))))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(new Response('{"error":{"message":"bad"}}', {status: 400})));
+    const result = client.sendGcode('G28', {timeoutMs: 100});
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await result).kind).toBe('timeout');
+    expect((await client.sendGcode('G28')).kind).toBe('transport');
+    expect(await client.sendGcode('G28')).toEqual({success: false, kind: 'rejected', error: 'HTTP 400: bad'});
+    expect(fetch).toHaveBeenCalledTimes(3);
+  }, 1000);
+});

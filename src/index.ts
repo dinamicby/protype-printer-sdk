@@ -10,8 +10,8 @@
 
 // ─── API Layer ──────────────────────────────────────
 export { MoonrakerClient } from './api/moonraker-client';
-export type { GcodeSendEvent } from './api/moonraker-client';
-export { MoonrakerWebSocket, wsUrlFromHttp } from './api/moonraker-ws';
+export type { GcodeSendEvent, MoonrakerSocket } from './api/moonraker-client';
+export { MoonrakerWebSocket, MoonrakerRpcError, type MoonrakerRpcErrorKind, wsUrlFromHttp } from './api/moonraker-ws';
 // `heater_generic` naming: every printer spells its chamber and dryers its own
 // way, so reading a slot and setting its target both resolve through these.
 export {

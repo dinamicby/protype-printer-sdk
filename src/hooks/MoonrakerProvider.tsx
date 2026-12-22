@@ -27,7 +27,7 @@ import { useStore } from 'zustand';
 import { useStoreWithEqualityFn } from 'zustand/traditional';
 import { MoonrakerClient } from '../api/moonraker-client';
 import { MoonrakerWebSocket, wsUrlFromHttp, wsdiag } from '../api/moonraker-ws';
-import type { ConnectionMode, PrinterStatus, MoonrakerConfig } from '../api/types';
+import type { ApiResult, ConnectionMode, PrinterStatus, MoonrakerConfig } from '../api/types';
 import {
   classifyGenericHeater,
   discoverGenericHeaterObjects,
@@ -42,6 +42,18 @@ import {
   type PrinterStore,
   type PrinterStoreState,
 } from '../store/printer-store';
+
+/**
+ * Есть ли связь после опроса статуса; `failure` — почему он не удался, `null` — удался.
+ *
+ * Живой сокет перекрывает только молчание HTTP: опрос мог не дождаться соединения.
+ * Ответ с отказом — это ответ: 503 приходит, когда процесс Klipper мёртв, а плата и
+ * сокет живы, и показывать застывший статус как живой нельзя.
+ */
+export function connectedAfterPoll(failure: ApiResult<unknown>['kind'] | null, socketLive: boolean): boolean {
+  if (failure === null) return true;
+  return failure !== 'rejected' && socketLive;
+}
 
 // ─── Context Shape ─────────────────────────────────────────
 
@@ -97,6 +109,11 @@ interface MoonrakerProviderProps {
   /** Disable WebSocket (use polling only) */
   disableWebSocket?: boolean;
   /**
+   * Слать G-code и аварийную остановку по WebSocket, а не по HTTP. По умолчанию —
+   * только в режиме `local`: пропускает ли команды облачный релей, не проверено.
+   */
+  commandsOverSocket?: boolean;
+  /**
    * Resolves the current bearer token for the ProControl proxy. Should be a
    * stable reference (e.g. a ref reader) so identity doesn't change on token
    * refresh — otherwise the client/WS would be recreated each refresh.
@@ -121,6 +138,7 @@ export function MoonrakerProvider({
   mode = 'remote',
   pollInterval,
   disableWebSocket = false,
+  commandsOverSocket = mode === 'local',
   getAuthToken,
   getApiKey,
   onAuthError,
@@ -162,7 +180,6 @@ export function MoonrakerProvider({
   const store = useMemo(() => createPrinterStore(), [client]);
 
   // WebSocket client
-  const wsRef = useRef<MoonrakerWebSocket | null>(null);
   const ws = useMemo(() => {
     const wsUrl = wsUrlFromHttp(baseUrl);
     return new MoonrakerWebSocket({
@@ -174,55 +191,63 @@ export function MoonrakerProvider({
     });
   }, [baseUrl, mode, stableGetAuthToken, stableGetApiKey]);
 
-  // Keep ref in sync
-  useEffect(() => {
-    wsRef.current = ws;
-  }, [ws]);
-
   // ─── Polling ─────────────────────────────────────────
 
   const refresh = useCallback(async () => {
+    let error: string | null = null;
+    let failure: ApiResult<unknown>['kind'] | null = null;
     try {
       const result = await client.getPrinterStatus();
       if (result.success && result.data) {
         store.getState().applyStatus(result.data);
-        store.getState().setConnection({ isConnected: true, error: null });
       } else {
-        store.getState().setConnection({
-          isConnected: false,
-          error: result.error ?? 'Failed to fetch printer status',
-        });
+        error = result.error ?? 'Failed to fetch printer status';
+        failure = result.kind ?? 'rejected';
       }
-    } catch (err: any) {
-      store.getState().setConnection({
-        isConnected: false,
-        error: err?.message ?? 'Connection error',
-      });
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Connection error';
+      failure = 'transport';
     }
-  }, [client, store]);
+    store.getState().setConnection({
+      isConnected: connectedAfterPoll(failure, ws.isLive()),
+      error,
+    });
+  }, [client, store, ws]);
 
   // Poll on interval — createPoller guarantees no overlapping requests
   // (a hung Moonraker used to stack timed-out requests every 2 s).
   //
-  // Cadence is dynamic: while the WS is live, REST polling backs off to a
-  // 15 s heartbeat (a safety net against missed WS notifications); once the
-  // WS drops, it snaps back to client.pollInterval so the UI still updates
-  // promptly without a live push channel.
+  // Cadence is dynamic: while the WS is live and the last poll succeeded, REST
+  // polling backs off to a 15 s heartbeat (a safety net against missed WS
+  // notifications). Otherwise it runs at client.pollInterval. Следим по таймеру,
+  // а не по событию закрытия: за прокси молчащий сокет числится открытым.
   useEffect(() => {
     const HEARTBEAT_MS = 15_000;
     const poller = createPoller(refresh, client.pollInterval);
     poller.start();
-    const unsub = store.subscribe(
-      (s) => s.wsConnected,
-      (wsConnected) => poller.setInterval(wsConnected ? HEARTBEAT_MS : client.pollInterval),
-    );
-    return () => { unsub(); poller.stop(); };
-  }, [refresh, client.pollInterval, store]);
+    if (disableWebSocket) return () => poller.stop();
+
+    let calm = false;
+    const watch = setInterval(() => {
+      const state = store.getState();
+      const live = ws.isLive();
+      const next = live && state.error === null;
+      if (next !== calm) {
+        calm = next;
+        poller.setInterval(calm ? HEARTBEAT_MS : client.pollInterval);
+      }
+      // Связь держалась только на сокете — вместе с ним она и кончилась.
+      if (!live && state.error !== null && state.isConnected) state.setConnection({ isConnected: false });
+    }, 1000);
+    return () => { clearInterval(watch); poller.stop(); };
+  }, [refresh, client.pollInterval, store, ws, disableWebSocket]);
 
   // ─── WebSocket ───────────────────────────────────────
 
   useEffect(() => {
     if (disableWebSocket) return;
+
+    if (commandsOverSocket) client.attachSocket(ws);
 
     // Listen for connection state
     const handleConnection = (data: any) => {
@@ -262,11 +287,13 @@ export function MoonrakerProvider({
     ws.connect();
 
     return () => {
+      client.attachSocket(null);
+      store.getState().setConnection({ wsConnected: false });
       ws.off('connection', handleConnection);
       ws.off('status_update', handleStatusUpdate);
       ws.disconnect();
     };
-  }, [ws, disableWebSocket, store]);
+  }, [client, ws, commandsOverSocket, disableWebSocket, store]);
 
   // ─── Context Value ───────────────────────────────────
 

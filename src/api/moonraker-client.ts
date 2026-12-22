@@ -110,7 +110,55 @@ interface RequestControl {
  * homing became three back-to-back homings ("парковка по кругу"). So G-code sends get
  * a generous deadline AND zero retries: a non-idempotent command is sent exactly once.
  */
-const GCODE_SEND: RequestControl = { timeoutMs: 10 * 60_000, retries: 0 };
+const GCODE_HTTP_TIMEOUT_MS = 10 * 60_000;
+/** По сокету ожидание никому не мешает, а PID стола идёт до часа. */
+const GCODE_RPC_TIMEOUT_MS = 2 * 60 * 60_000;
+/**
+ * Сколько G-code может одновременно висеть по HTTP. Moonraker не отвечает, пока
+ * скрипт не кончился, а WebKit даёт шесть соединений на адрес: шестая команда за
+ * PID_CALIBRATE не оставляла места ни опросу статуса, ни аварийной остановке, и
+ * живой принтер выглядел недоступным (Institute, 22.12.2026).
+ */
+const MAX_HTTP_GCODE = 3;
+const ESTOP_RPC_TIMEOUT_MS = 2000;
+
+/** Канал команд мимо HTTP. Узкий интерфейс, чтобы не связывать модули по кругу. */
+export interface MoonrakerSocket {
+  /** Открыт и недавно приносил кадры: открытый, но молчащий сокет — ещё не связь. */
+  isLive(): boolean;
+  call(method: string, params?: Record<string, unknown>, options?: {timeoutMs?: number}): Promise<unknown>;
+}
+
+/**
+ * Отказ RPC в том же виде, что у HTTP. Экраны различают отказ принтера, срок и
+ * обрыв по этим строкам («HTTP 400: …», «timed out», «Network»), поэтому слова
+ * «WebSocket closed» как есть отдавать нельзя: обрыв приняли бы за отказ.
+ */
+function rpcFailure(err: unknown, timeoutMs: number): ApiResult<void> {
+  const failure = err as {kind?: string; code?: number; message?: string} | null;
+  const message = failure?.message ?? String(err);
+  if (failure?.kind === 'rejected') {
+    // Ядро маскирует запрет под JSON-RPC «метод не найден».
+    const status = failure.code === -32601 && message.startsWith('blocked by RBAC:')
+      ? 403 : failure.code ?? 400;
+    return { success: false, kind: 'rejected', error: httpErrorMessage(status, undefined, message) };
+  }
+  if (failure?.kind === 'timeout') return timedOut(timeoutMs);
+  return { success: false, kind: 'transport', error: `Network error: ${message}` };
+}
+
+function timedOut(timeoutMs: number): ApiResult<void> {
+  return { success: false, kind: 'timeout', error: `Request timed out after ${timeoutMs}ms` };
+}
+
+// Оператор может перестать ждать раньше, чем принтер закончит команду.
+function waitForGcode(completion: Promise<ApiResult<void>>, timeoutMs: number): Promise<ApiResult<void>> {
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<ApiResult<void>>(resolve => {
+    timer = setTimeout(() => resolve(timedOut(timeoutMs)), timeoutMs);
+  });
+  return Promise.race([completion, deadline]).finally(() => clearTimeout(timer));
+}
 
 /**
  * The Protype CD400 layout, used only when `printer.objects.list` says nothing.
@@ -184,6 +232,8 @@ export class MoonrakerClient {
   private baseUrl: string;
   private timeout: number;
   private maxRetries: number;
+  private socket: MoonrakerSocket | null = null;
+  private httpGcodeCount = 0;
   private gcodeObservers = new Set<(ev: GcodeSendEvent) => void>();
   /** printer.objects.list once it answered — heaters and fans are discovered from it; see objectList(). */
   private objectListCache: string[] | null = null;
@@ -195,9 +245,16 @@ export class MoonrakerClient {
     this.maxRetries = config.maxRetries ?? defaults.maxRetries;
   }
 
+  /** Отдать команды сокету; `null` — вернуть их на HTTP. */
+  attachSocket(socket: MoonrakerSocket | null): void {
+    this.socket = socket;
+  }
+
   /** Update the base URL (e.g. when switching printers) */
   setBaseUrl(url: string): void {
-    this.baseUrl = url.replace(/\/$/, '');
+    const next = url.replace(/\/$/, '');
+    if (this.baseUrl !== next) this.attachSocket(null);
+    this.baseUrl = next;
     this.config = { ...this.config, baseUrl: this.baseUrl };
     // Another address may be another printer: its heaters and fans are asked
     // for again, not borrowed from the previous one's objects.list.
@@ -300,13 +357,13 @@ export class MoonrakerClient {
 
       if (result.status >= 400) {
         this.notifyIfUnauthorized(result.status);
-        return { success: false, error: httpErrorMessage(result.status, result.body) };
+        return { success: false, kind: 'rejected', error: httpErrorMessage(result.status, result.body) };
       }
 
       const json = JSON.parse(result.body);
       return { success: true, data: json.result ?? json };
     } catch (err: any) {
-      return { success: false, error: err?.message ?? 'NativeHTTP error' };
+      return { success: false, kind: 'transport', error: err?.message ?? 'NativeHTTP error' };
     }
   }
 
@@ -326,7 +383,7 @@ export class MoonrakerClient {
         if (result.success) return result;
         lastError = result.error ?? lastError;
         // Don't retry 4xx
-        if (lastError.startsWith('HTTP 4')) return result;
+        if (attempt === maxRetries || lastError.startsWith('HTTP 4')) return result;
         if (attempt < maxRetries) {
           await new Promise<void>((r) => setTimeout(r, 500 * (attempt + 1)));
         }
@@ -335,6 +392,7 @@ export class MoonrakerClient {
     }
 
     let lastError: string = 'Unknown error';
+    let kind: ApiResult<T>['kind'] = 'transport';
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
@@ -354,11 +412,12 @@ export class MoonrakerClient {
           // Surface Moonraker's real error body (e.g. Klipper gcode error) instead
           // of a bare status — otherwise the actual cause is invisible to callers.
           const errBody = await resp.text().catch(() => '');
+          kind = 'rejected';
           lastError = httpErrorMessage(resp.status, errBody, resp.statusText);
           // Don't retry on 4xx client errors
           if (resp.status >= 400 && resp.status < 500) {
             this.notifyIfUnauthorized(resp.status);
-            return { success: false, error: lastError };
+            return { success: false, kind, error: lastError };
           }
           continue;
         }
@@ -366,7 +425,8 @@ export class MoonrakerClient {
         const json = await resp.json();
         return { success: true, data: json.result ?? json };
       } catch (err: any) {
-        lastError = err?.name === 'AbortError'
+        kind = controller.signal.aborted || err?.name === 'AbortError' ? 'timeout' : 'transport';
+        lastError = kind === 'timeout'
           ? `Request timed out after ${timeout}ms`
           : err?.message ?? 'Network error';
 
@@ -378,7 +438,7 @@ export class MoonrakerClient {
       }
     }
 
-    return { success: false, error: lastError };
+    return { success: false, kind, error: lastError };
   }
 
   private get<T>(path: string): Promise<ApiResult<T>> {
@@ -607,7 +667,7 @@ export class MoonrakerClient {
 
     const query = objects.map((o) => encodeURIComponent(o)).join('&');
     const res = await this.get<any>(`/printer/objects/query?${query}`);
-    if (!res.success || !res.data) return { success: false, error: res.error };
+    if (!res.success || !res.data) return { success: false, kind: res.kind, error: res.error };
 
     const status = res.data.status ?? res.data;
     return { success: true, data: this.parsePrinterStatus(status) };
@@ -890,14 +950,55 @@ export class MoonrakerClient {
     return () => this.gcodeObservers.delete(cb);
   }
 
-  async sendGcode(script: string): Promise<ApiResult<void>> {
-    // GCODE_SEND: generous deadline + zero retries — a blocking, non-idempotent
-    // command (homing, calibration, heat-and-wait) must be sent exactly once.
-    const completion = this.post<void>('/printer/gcode/script', { script }, GCODE_SEND);
+  private async sendHttpGcode(script: string, timeoutMs = GCODE_HTTP_TIMEOUT_MS): Promise<ApiResult<void>> {
+    // Оставляем соединения WebKit для статуса и аварийной остановки.
+    if (this.httpGcodeCount >= MAX_HTTP_GCODE) {
+      return { success: false, kind: 'busy', error: 'Too many pending G-code requests' };
+    }
+    this.httpGcodeCount++;
+    try {
+      return await this.post<void>('/printer/gcode/script', { script }, { timeoutMs, retries: 0 });
+    } finally {
+      this.httpGcodeCount--;
+    }
+  }
+
+  /**
+   * Команда по живому сокету, иначе по HTTP. Кадр ушёл — исход неизвестен, и
+   * повтор по HTTP выполнил бы её второй раз (см. GCODE_HTTP_TIMEOUT_MS выше);
+   * повторять можно только аварийную остановку.
+   */
+  private async command(
+    method: string,
+    params: Record<string, unknown> | undefined,
+    timeoutMs: number,
+    http: () => Promise<ApiResult<void>>,
+  ): Promise<ApiResult<void>> {
+    if (!this.socket?.isLive()) return http();
+    const address = this.baseUrl;
+    try {
+      await this.socket.call(method, params, { timeoutMs });
+      return { success: true };
+    } catch (err) {
+      const safe = method === 'printer.emergency_stop' || (err as {kind?: string} | null)?.kind === 'not-sent';
+      if (safe && address === this.baseUrl) return http();
+      return rpcFailure(err, timeoutMs);
+    }
+  }
+
+  /**
+   * Отправить G-code. `timeoutMs` ограничивает ожидание вызывающего, а не саму
+   * команду: `kind: 'timeout'` значит «стоит в очереди принтера», и наблюдатели
+   * onGcodeSent узнают настоящий конец по своему `completion`.
+   */
+  async sendGcode(script: string, {timeoutMs}: {timeoutMs?: number} = {}): Promise<ApiResult<void>> {
+    const viaSocket = this.socket?.isLive() ?? false;
+    const completion = this.command('printer.gcode.script', { script }, GCODE_RPC_TIMEOUT_MS,
+      () => this.sendHttpGcode(script, timeoutMs));
     for (const cb of this.gcodeObservers) {
       try { cb({ script, completion }); } catch { /* observer bugs must not break sends */ }
     }
-    return completion;
+    return viaSocket && timeoutMs !== undefined ? waitForGcode(completion, timeoutMs) : completion;
   }
 
   /**
@@ -955,11 +1056,13 @@ export class MoonrakerClient {
   }
 
   async emergencyStop(): Promise<ApiResult<void>> {
-    return this.post('/printer/emergency_stop');
+    return this.command('printer.emergency_stop', undefined, ESTOP_RPC_TIMEOUT_MS,
+      () => this.post('/printer/emergency_stop'));
   }
 
   async firmwareRestart(): Promise<ApiResult<void>> {
-    return this.post('/printer/firmware_restart');
+    return this.command('printer.firmware_restart', undefined, this.timeout,
+      () => this.post('/printer/firmware_restart', undefined, { retries: 0 }));
   }
 
   // ─── Extrusion ─────────────────────────────────────────

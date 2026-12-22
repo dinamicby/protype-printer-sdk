@@ -349,6 +349,11 @@ export interface ApiResult<T> {
   success: boolean;
   data?: T;
   error?: string;
+  /**
+   * Почему не удалось: `rejected` — сервер ответил отказом; `transport` — ответа
+   * нет; `timeout` — ждать перестали мы; `busy` — не отправляли, места нет.
+   */
+  kind?: 'rejected' | 'transport' | 'timeout' | 'busy';
 }
 
 // ─── WebSocket Events ──────────────────────────────────────

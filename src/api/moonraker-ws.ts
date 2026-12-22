@@ -34,6 +34,20 @@ interface JsonRpcResponse {
   params?: any[];
 }
 
+/** `not-sent` — кадр точно не ушёл, повтор безопасен; остальное — исход неизвестен. */
+export type MoonrakerRpcErrorKind = 'rejected' | 'timeout' | 'closed' | 'not-sent';
+
+export class MoonrakerRpcError extends Error {
+  constructor(
+    message: string,
+    readonly kind: MoonrakerRpcErrorKind,
+    readonly code?: number,
+  ) {
+    super(message);
+    this.name = 'MoonrakerRpcError';
+  }
+}
+
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (reason: any) => void;
@@ -173,6 +187,7 @@ export class MoonrakerWebSocket {
   private reconnectCount = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _isConnected = false;
+  private lastFrameAt: number | null = null;
   private subscribedObjects: Record<string, string[] | null> = {};
   private statusUpdateCount = 0; // WSDIAG: pushes actually received
   private health = new SubscriptionHealth(0);
@@ -192,6 +207,16 @@ export class MoonrakerWebSocket {
 
   get isConnected(): boolean {
     return this._isConnected;
+  }
+
+  /**
+   * Сокет открыт и кадр был недавно. Moonraker сам шлёт notify_proc_stat_update
+   * раз в секунду, поэтому тишина — это обрыв: у обесточенной платы сокет за
+   * прокси ещё долго числится открытым.
+   */
+  isLive(maxSilenceMs = 10_000): boolean {
+    return this._isConnected && this.ws?.readyState === WebSocket.OPEN &&
+      this.lastFrameAt !== null && Date.now() - this.lastFrameAt <= maxSilenceMs;
   }
 
   // ─── Connection Lifecycle ──────────────────────────────
@@ -231,6 +256,7 @@ export class MoonrakerWebSocket {
       return;
     }
 
+    this.lastFrameAt = null;
     this.ws.onopen = () => {
       this._isConnected = true;
       this.reconnectCount = 0;
@@ -267,6 +293,7 @@ export class MoonrakerWebSocket {
     };
 
     this.ws.onmessage = (event) => {
+      this.lastFrameAt = Date.now();
       try {
         const msg: JsonRpcResponse = JSON.parse(event.data as string);
         this.handleMessage(msg);
@@ -356,10 +383,14 @@ export class MoonrakerWebSocket {
   // ─── JSON-RPC Calls ────────────────────────────────────
 
   /** Call any Moonraker JSON-RPC method */
-  call<T = any>(method: string, params?: Record<string, any>): Promise<T> {
+  call<T = any>(
+    method: string,
+    params?: Record<string, any>,
+    {timeoutMs = this.config.rpcTimeout}: {timeoutMs?: number} = {},
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        return reject(new Error('WebSocket not connected'));
+        return reject(new MoonrakerRpcError('WebSocket not connected', 'not-sent'));
       }
 
       const id = ++this.requestId;
@@ -370,13 +401,28 @@ export class MoonrakerWebSocket {
         ...(params ? { params } : {}),
       };
 
+      let frame: string;
+      try {
+        frame = JSON.stringify(request);
+      } catch (err) {
+        return reject(new MoonrakerRpcError(err instanceof Error ? err.message : String(err), 'not-sent'));
+      }
+
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`RPC timeout: ${method}`));
-      }, this.config.rpcTimeout);
+        reject(new MoonrakerRpcError(`RPC timeout: ${method}`, 'timeout'));
+      }, timeoutMs);
 
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify(request));
+      try {
+        this.ws.send(frame);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        // Только InvalidStateError гарантирует отказ до записи кадра.
+        const kind = (err as Error)?.name === 'InvalidStateError' ? 'not-sent' : 'closed';
+        reject(new MoonrakerRpcError(err instanceof Error ? err.message : String(err), kind));
+      }
     });
   }
 
@@ -468,7 +514,7 @@ export class MoonrakerWebSocket {
         clearTimeout(pending.timer);
         this.pending.delete(msg.id);
         if (msg.error) {
-          pending.reject(new Error(msg.error.message));
+          pending.reject(new MoonrakerRpcError(msg.error.message, 'rejected', msg.error.code));
         } else {
           pending.resolve(msg.result);
         }
@@ -512,7 +558,7 @@ export class MoonrakerWebSocket {
   private rejectAllPending(reason: string): void {
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
-      pending.reject(new Error(reason));
+      pending.reject(new MoonrakerRpcError(reason, 'closed'));
       this.pending.delete(id);
     }
   }
