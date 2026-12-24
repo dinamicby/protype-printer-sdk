@@ -49,6 +49,7 @@ import {
   parseGenericHeaters,
 } from './heaters';
 import { fanLimitsFromSettings, genericFansToQuery, parseGenericFans } from './generic-fans';
+import { parseMotionReport } from './motion-report';
 import type { PrinterIdentity } from './match-printer-model';
 // Native deps come from a platform-resolved module: Metro picks
 // native-deps.native.ts (static react-native import), other bundlers get the
@@ -665,7 +666,11 @@ export class MoonrakerClient {
       'bed_mesh',
     ];
 
-    const query = objects.map((o) => encodeURIComponent(o)).join('&');
+    // Of motion_report only the position is needed; the rest is stepper lists.
+    const query = [
+      ...objects.map((o) => encodeURIComponent(o)),
+      'motion_report=live_position',
+    ].join('&');
     const res = await this.get<any>(`/printer/objects/query?${query}`);
     if (!res.success || !res.data) return { success: false, kind: res.kind, error: res.error };
 
@@ -749,6 +754,14 @@ export class MoonrakerClient {
           e: Number(gm.gcode_position[3] ?? 0),
         },
       }),
+      ...(Array.isArray(gm.position) && {
+        position: {
+          x: Number(gm.position[0] ?? 0),
+          y: Number(gm.position[1] ?? 0),
+          z: Number(gm.position[2] ?? 0),
+          e: Number(gm.position[3] ?? 0),
+        },
+      }),
       // homing_origin — the live SET_GCODE_OFFSET / babystep offset; its Z is
       // what tuning panels display and adjust during a print.
       ...(Array.isArray(gm.homing_origin) && {
@@ -760,6 +773,8 @@ export class MoonrakerClient {
         },
       }),
     };
+
+    const motionReport = parseMotionReport(obj.motion_report);
 
     // Part cooling fan — Klipper [fan] section, speed is 0..1 fraction.
     const fanObj = obj.fan;
@@ -860,6 +875,7 @@ export class MoonrakerClient {
       virtualSdCard,
       displayStatus,
       gcodeMove,
+      ...(motionReport && { motionReport }),
       fan,
       genericFans: parseGenericFans(obj),
       filamentSensors,

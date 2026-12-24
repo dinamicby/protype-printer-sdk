@@ -36,6 +36,7 @@ import {
   isGenericHeaterKey,
 } from '../api/heaters';
 import { genericFansToQuery, isGenericFanKey, mergeGenericFan } from '../api/generic-fans';
+import { parseMotionReport } from '../api/motion-report';
 import { createPoller } from '../utils/poller';
 import {
   createPrinterStore,
@@ -373,7 +374,7 @@ export function usePrinterSelector<T>(
  * and `genericFansToQuery` always adds the IDEX T1 part fan — a value that is
  * not subscribed refreshes only on the 15 s REST heartbeat.
  */
-export function statusSubscription(objectNames: string[]): Record<string, null> {
+export function statusSubscription(objectNames: string[]): Record<string, string[] | null> {
   const own = [...discoverGenericHeaterObjects(objectNames), ...genericFansToQuery(objectNames)];
   return {
     ...fixedSubscription(),
@@ -381,7 +382,7 @@ export function statusSubscription(objectNames: string[]): Record<string, null> 
   };
 }
 
-function fixedSubscription(): Record<string, null> {
+function fixedSubscription(): Record<string, string[] | null> {
   const fsSub: Record<string, null> = {};
   for (let i = 1; i <= 10; i++) {
     fsSub[`filament_switch_sensor FS${i}`] = null;
@@ -392,6 +393,8 @@ function fixedSubscription(): Record<string, null> {
     virtual_sdcard: null,
     display_status: null,
     gcode_move: null,
+    // Where the head is while it moves; velocities would only add updates.
+    motion_report: ['live_position'],
     toolhead: null,
     extruder: null,
     extruder1: null,
@@ -462,8 +465,8 @@ export function mergeStatusUpdate(
     };
   }
 
-  // gcode_move — including gcode_position, the live position Mainsail/Fluidd
-  // show. toolhead.position lags it, so consumers prefer this when present.
+  // gcode_move — including gcode_position, where the last accepted command
+  // leads. The moving head itself is motion_report.live_position, below.
   if (update.gcode_move) {
     const gm = update.gcode_move;
     const prevGcodeMove = prev.gcodeMove ?? { speedFactor: 1, extrudeFactor: 1, speed: 0 };
@@ -480,6 +483,14 @@ export function mergeStatusUpdate(
           e: gm.gcode_position[3] ?? prevGcodeMove.gcodePosition?.e ?? 0,
         },
       }),
+      ...(Array.isArray(gm.position) && {
+        position: {
+          x: gm.position[0] ?? prevGcodeMove.position?.x ?? 0,
+          y: gm.position[1] ?? prevGcodeMove.position?.y ?? 0,
+          z: gm.position[2] ?? prevGcodeMove.position?.z ?? 0,
+          e: gm.position[3] ?? prevGcodeMove.position?.e ?? 0,
+        },
+      }),
       // homing_origin — the babystep offset. Merged here as well as in the REST
       // parse: a panel that adjusts it must see the result of its own command
       // now, not on the next heartbeat.
@@ -493,6 +504,9 @@ export function mergeStatusUpdate(
       }),
     };
   }
+
+  const motionReport = parseMotionReport(update.motion_report);
+  if (motionReport) next.motionReport = motionReport;
 
   // Computed progress — slicer wins, vsd is fallback.
   next.progress = (next.displayStatus?.progress ?? 0) > 0

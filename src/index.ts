@@ -64,6 +64,7 @@ export type {
   ConnectionMode,
   MoonrakerConfig,
   PrinterStatus,
+  MotionReport,
   HeaterState,
   HeaterLimits,
   TemperatureData,

@@ -170,17 +170,34 @@ export interface GcodeMove {
   /** Current commanded speed in mm/s. */
   speed: number;
   /**
-   * Live G-code position — what Mainsail and Fluidd display while the machine
-   * moves. Absent until a `gcode_move` update carrying it arrives, so consumers
-   * must fall back to `toolhead.position`.
+   * G-code position of the last accepted command, not of the moving head: a jog
+   * jumps it to the target at once, homing leaves it still until the end. Where
+   * the head is right now is `motionReport.livePosition`. Absent until a
+   * `gcode_move` update carrying it arrives, so consumers must fall back to
+   * `toolhead.position`.
    */
   gcodePosition?: Position;
+  /**
+   * The same command in machine coordinates, before bed mesh. The difference
+   * from `gcodePosition` is the active offset (SET_GCODE_OFFSET, G92).
+   */
+  position?: Position;
   /**
    * Current G-code offset (SET_GCODE_OFFSET / babystepping), Klipper's
    * `homing_origin`. `z` is what tuning panels show as "Z offset". Absent
    * until a `gcode_move` payload carrying it arrives.
    */
   homingOrigin?: Position;
+}
+
+// ─── Motion Report (where the head is now) ─────────────────
+
+export interface MotionReport {
+  /**
+   * Machine position at this moment, in the coordinates of `toolhead.position`.
+   * Klipper refreshes it four times a second while the machine moves.
+   */
+  livePosition: { x: number; y: number; z: number };
 }
 
 // ─── Fan ───────────────────────────────────────────────────
@@ -241,6 +258,8 @@ export interface PrinterStatus {
   virtualSdCard: VirtualSdCard;
   displayStatus: DisplayStatus;
   gcodeMove: GcodeMove;
+  /** Absent until the printer reports `motion_report.live_position`. */
+  motionReport?: MotionReport;
   fan: FanState | null;
   /**
    * Every `fan_generic` this printer reports, under its real Klipper name —
